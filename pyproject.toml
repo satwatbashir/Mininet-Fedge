@@ -49,7 +49,7 @@ clip_norm = 1.0
 lr_gamma = 1.0
 
 # FedProx / stability gates
-prox_mu = 0.0
+prox_mu = 0.01
 prox_mu_min = 0.0
 acc_stable_threshold = 0.0
 loss_delta = 0.0
@@ -65,9 +65,11 @@ cluster_better_delta = 0.0
 dataset_flag = "cifar10"
 
 # Dirichlet Partitioning (kept; used by your partitioner)
+# alpha_server: high value (10.0) ensures servers get diverse data across classes
+# alpha_client: 0.5 matches FedProx baseline for non-IID comparison
 [tool.flwr.hierarchy.dirichlet]
 alpha_server = 10.0
-alpha_client = 0.7
+alpha_client = 0.5
 seed = 123
 
 # ------------------------------------------------------------
@@ -78,7 +80,7 @@ enable = true
 start_round = 1
 frequency = 1
 method = "cosine_similarity"
-tau = 0.01
+tau = 0.20
 
 # (cloud_flower.py currently reads `[tool.flwr.cluster]` too;
 # keep an empty section to avoid key errors in some variants)

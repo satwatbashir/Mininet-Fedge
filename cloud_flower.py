@@ -223,9 +223,14 @@ class CloudFedAvg(FedAvg):
         import os, time
         from pathlib import Path
 
+        # NEW: reset maps per round to avoid stale cids
+        self._cid_to_node, self._node_to_cid = {}, {}
+
         expected_ids = [f"s{i}_g{server_round}" for i in range(self.num_servers)]
         logger.info(f"[Cloud Round {server_round}] ENTER configure_fit (expected={expected_ids})")
-
+        # ⏱️ Start round wall-clock at the *beginning* of configure_fit
+        self._round_t0 = time.time()
+        self._bytes_down_to_proxies = None
         # --- Settings (env/attrs) ---
         timeout_sec = getattr(self, "proxy_wait_timeout_sec", 120)
         adaptive_extend_sec = int(os.getenv("CLOUD_ADAPTIVE_EXTEND_SEC", "600"))
@@ -252,6 +257,7 @@ class CloudFedAvg(FedAvg):
                 if f.exists():
                     done.append(i)
             return tuple(done)
+
 
         def _snapshot_presence():
             # (Re)build node_id maps if possible. If props aren’t supported, maps may stay empty.
@@ -283,6 +289,13 @@ class CloudFedAvg(FedAvg):
             newly_seen = [nid for nid in present if nid not in connected_once]
             if newly_seen:
                 connected_once.update(newly_seen)
+                if deadline is not None and now >= deadline:
+                    # Soft-wait: do NOT raise, just yield no clients so Flower will call us again.
+                    logger.warning(
+                        f"[Cloud Round {server_round}] Timeout window reached; still missing {missing}. "
+                        f"Continuing to wait (returning no clients this tick)."
+                    )
+                    return []
                 if deadline is not None:
                     deadline += adaptive_extend_sec
                     logger.info(
@@ -317,19 +330,24 @@ class CloudFedAvg(FedAvg):
                 break
 
             # Exit condition B: all leaf servers for this round are done AND heartbeat files exist
-            if set(done_servers) == set(range(self.num_servers)) and hb_all:
-                logger.info(f"[Cloud Round {server_round}] All leaf servers done and heartbeat files present")
+                
+            if set(done_servers) == set(range(self.num_servers)) and hb_all and len(available) >= self.num_servers:
+                logger.info(f"[Cloud Round {server_round}] Leaf servers done, HB present, and proxies connected")
+                # Try one more refresh to catch node_ids before dispatch
+                _ = self._refresh_properties(client_manager, server_round=server_round)
                 break
-
             # Abort flags / timeout
             if shutdown_file.exists():
                 raise RuntimeError(f"Round {server_round}: shutdown requested; still missing → {missing}")
             if crash_file.exists():
                 raise RuntimeError(f"Round {server_round}: crash flag present; still missing → {missing}")
             if deadline is not None and now >= deadline:
-                raise RuntimeError(
-                    f"Round {server_round}: proxies missing after {timeout_sec}s (+{adaptive_extend_sec}s per progress) → {missing}"
+                logger.warning(
+                    f"[Cloud Round {server_round}] Wait window elapsed; still missing {missing}. "
+                    f"Continuing to wait (no dispatch until all expected node_ids and heartbeats are present)."
                 )
+                # roll the window forward to keep waiting
+                deadline = now + max(60, adaptive_extend_sec)
 
             time.sleep(sleep_step)
 
@@ -390,14 +408,16 @@ class CloudFedAvg(FedAvg):
         fit_ins = FitIns(parameters=parameters, config=dict(base_config))
         selected = [(cp, fit_ins) for cp in clients]
 
+        try:
+            one_model_bytes = sum(arr.nbytes for arr in parameters_to_ndarrays(parameters))
+            self._bytes_down_to_proxies = int(one_model_bytes * len(selected))
+        except Exception:
+            self._bytes_down_to_proxies = None
+
         logger.info(
             f"[Cloud Round {server_round}] ⚡ DISPATCH: sending FitIns to {len(selected)}/{self.num_servers} proxies"
         )
         return selected
-
-
-
-
 
     def aggregate_fit(self, server_round: int, results, failures):
         """✅ OPTIMIZED: Dynamic clustering every round, fixed call signature + dual signal paths."""
@@ -578,6 +598,112 @@ class CloudFedAvg(FedAvg):
 
         logger.info(f"[Cloud Round {server_round}] ✅ Completion signals created")
 
+        # 5.5) Append per-round cloud metrics CSV (metrics/cloud/cloud_metrics.csv)
+        try:
+            mdir = _metrics_dir()
+            path = mdir / "cloud_metrics.csv"
+
+            # How many servers we expected this round vs. how many reported results
+            try:
+                num_expected = len(self._expected_node_ids(server_round))
+            except Exception:
+                num_expected = getattr(self, "num_servers", None)
+
+            num_present = len(results)
+            total_examples = int(sum(pr.num_examples for _, pr in results)) if results else 0
+
+            # If clustering ran and 'assignments' exists, count clusters; otherwise None
+            try:
+                n_clusters = len(set(assignments.values()))
+            except Exception:
+                n_clusters = None
+
+            # ⏱️ Round wall-clock since configure_fit
+            try:
+                round_wall_clock = time.time() - getattr(self, "_round_t0", time.time())
+            except Exception:
+                round_wall_clock = None
+
+            # ✅ ACTUAL COMM TIME: Extract compute times from proxy results
+            # Proxies report their leaf server's compute time in metrics
+            proxy_comp_times = []
+            for _, pr in results:
+                # Proxy may report compute_s from the underlying leaf server
+                comp_s = pr.metrics.get("compute_s", 0.0)
+                if comp_s is None:
+                    comp_s = 0.0
+                proxy_comp_times.append(float(comp_s))
+
+            max_proxy_comp_time = max(proxy_comp_times) if proxy_comp_times else 0.0
+            total_proxy_comp_time = sum(proxy_comp_times) if proxy_comp_times else 0.0
+
+            # Actual communication time = round_wall_clock - aggregation - max(comp times)
+            # Since proxies run in parallel, we use max compute time
+            if round_wall_clock is not None:
+                actual_comm_time = max(0.0, round_wall_clock - aggregation_time - max_proxy_comp_time)
+            else:
+                actual_comm_time = None
+
+            # ⬆️ Sum proxy→cloud upload bytes (size of returned server models)
+            try:
+                bytes_up_from_proxies = int(sum(
+                    sum(arr.nbytes for arr in parameters_to_ndarrays(pr.parameters))
+                    for _, pr in results
+                ))
+            except Exception:
+                bytes_up_from_proxies = None
+
+            # ⬇️ Cloud→proxy downlink bytes (computed at dispatch time)
+            bytes_down_to_proxies = getattr(self, "_bytes_down_to_proxies", None)
+
+            # Estimated communication time (theoretical, for comparison)
+            # Using assumed 50 Mbps bandwidth as baseline
+            total_bytes = (bytes_up_from_proxies or 0) + (bytes_down_to_proxies or 0)
+            estimated_comm_time = (total_bytes * 8.0) / (50.0 * 1e6) if total_bytes > 0 else 0.0
+
+            fields = [
+                "global_round",
+                "num_expected_servers",
+                "num_present_servers",
+                "total_examples",
+                "aggregation_time_s",
+                "clustering_enabled",
+                "n_clusters",
+                "cluster_method",
+                "cluster_tau",
+                "bytes_up_from_proxies",
+                "bytes_down_to_proxies",
+                "max_proxy_comp_time_s",
+                "total_proxy_comp_time_s",
+                "actual_comm_time_s",
+                "estimated_comm_time_s",
+                "round_wall_clock_s",
+                "timestamp",
+            ]
+            row = {
+                "global_round": server_round,
+                "num_expected_servers": num_expected,
+                "num_present_servers": num_present,
+                "total_examples": total_examples,
+                "aggregation_time_s": round(aggregation_time, 6),
+                "clustering_enabled": int(bool(getattr(self, "clustering_enabled", False))),
+                "n_clusters": n_clusters,
+                "cluster_method": getattr(self, "cluster_method", None) if getattr(self, "clustering_enabled", False) else None,
+                "cluster_tau": getattr(self, "cluster_tau", None) if getattr(self, "clustering_enabled", False) else None,
+                "bytes_up_from_proxies": bytes_up_from_proxies,
+                "bytes_down_to_proxies": bytes_down_to_proxies,
+                "max_proxy_comp_time_s": round(max_proxy_comp_time, 6),
+                "total_proxy_comp_time_s": round(total_proxy_comp_time, 6),
+                "actual_comm_time_s": round(actual_comm_time, 6) if actual_comm_time is not None else None,
+                "estimated_comm_time_s": round(estimated_comm_time, 6),
+                "round_wall_clock_s": round(round_wall_clock, 6) if round_wall_clock is not None else None,
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            _append_csv(path, fields, row)
+            logger.info(f"[Cloud Round {server_round}] Cloud metrics appended to {path}")
+        except Exception as e:
+            logger.warning(f"[Cloud Round {server_round}] Could not append cloud metrics CSV: {e}")
+
         return parent_result
 
         
@@ -645,9 +771,9 @@ def run_server():
 
     # Wait policy: <=0 means infinite; otherwise finite with adaptive extension in configure_fit()
     try:
-        strategy.proxy_wait_timeout_sec = int(os.getenv("CLOUD_WAIT_CLIENTS_SEC", "600"))
+        strategy.proxy_wait_timeout_sec = int(os.getenv("CLOUD_WAIT_CLIENTS_SEC", "0"))
     except Exception:
-        strategy.proxy_wait_timeout_sec = 600
+        strategy.proxy_wait_timeout_sec = 0
     logger.info(
         f"[Cloud Server] Proxy wait timeout set to {strategy.proxy_wait_timeout_sec}s "
         f"({'infinite' if strategy.proxy_wait_timeout_sec <= 0 else 'finite'})"

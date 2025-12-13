@@ -113,9 +113,12 @@ class LeafFedAvg(FedAvg):
         self.c_locals: Dict[str, NDArrays] = {}
         self._latest_global_parameters = None
         self.latest_parameters = initial_parameters
-        
+
         # ✅ FIX: Store total examples for model save
         self._last_total_examples = 0
+
+        # ✅ ACTUAL COMM TIME: Track round start times for actual communication measurement
+        self._round_start_times: Dict[int, float] = {}
         
         # Get configuration from pyproject.toml
         cfg = toml.load(self.project_root / "pyproject.toml")
@@ -269,7 +272,134 @@ class LeafFedAvg(FedAvg):
         round_time = time.time() - round_start_time
         logger.info(f"[{self.server_str}] Aggregation completed in {round_time:.2f}s")
         
-        return new_global, metrics
+        
+        # === ADD (A): always persist *per-client* fit metrics for this round
+        try:
+            self._write_fit_metrics_csv(rnd, results)
+        except Exception as e:
+            logger.warning(f"[{self.server_str}] Could not write client fit CSV: {e}")
+
+        # === ADD (B): write a minimal server_{id}_metrics.csv row even if no evaluate() happened
+        # === ADD (B): ALWAYS run server-shard evaluation and write full server_{id}_metrics.csv here
+        try:
+            import numpy as _np
+            from scipy import stats as _stats
+
+            # 1) Run server-side eval on this server's shard using the latest parameters
+            _dev = torch.device("cpu")
+            _model = Net()
+            if self.latest_parameters is not None:
+                _nds = parameters_to_ndarrays(self.latest_parameters)
+                set_weights(_model, _nds)
+            _batch = getattr(self, 'eval_batch_size', 32)
+            _testloader = get_cifar10_test_loader(
+                batch_size=_batch,
+                server_id=self.server_id,
+                num_servers=self.num_servers
+            )
+            _server_eval_t0 = time.time()
+            _server_loss, _server_acc = test(_model, _testloader, _dev)
+            _server_eval_time = time.time() - _server_eval_t0
+            _server_samples = len(_testloader.dataset)
+
+            # 2) Aggregate client-side training stats for comm/comp metrics
+            total_bytes_up   = int(sum(fr.metrics.get("bytes_up", 0) for _, fr in results))
+            total_bytes_down = int(sum(fr.metrics.get("bytes_down", 0) for _, fr in results))
+            avg_round_time   = float(_np.mean([fr.metrics.get("round_time", 0.0) for _, fr in results])) if results else 0.0
+            avg_compute_time = float(_np.mean([fr.metrics.get("compute_s", 0.0)   for _, fr in results])) if results else 0.0
+
+            # ✅ ACTUAL COMM TIME: Calculate actual round time and communication time
+            # Get round end time using perf_counter for high precision
+            _round_end_time = time.perf_counter()
+            _round_start_time = self._round_start_times.get(rnd, _round_end_time)
+            _actual_round_time = _round_end_time - _round_start_time
+
+            # Extract compute times from all clients
+            _comp_times = [fr.metrics.get("compute_s", 0.0) for _, fr in results]
+            _max_comp_time = max(_comp_times) if _comp_times else 0.0
+            _total_comp_time = sum(_comp_times) if _comp_times else 0.0
+
+            # Actual communication time = round time - max compute time
+            # (max because clients run in parallel, so we use the slowest one)
+            _actual_comm_time = max(0.0, _actual_round_time - _max_comp_time)
+
+            # Estimated communication time (theoretical, for comparison)
+            # Using assumed 50 Mbps bandwidth as baseline
+            _assumed_mbps = 50.0
+            _estimated_comm_time = ((total_bytes_up + total_bytes_down) * 8.0) / (_assumed_mbps * 1e6)
+
+            # 3) If you want agg_loss/agg_acc from clients' TRAIN eval (not test), compute a safe placeholder
+            #    Here we just leave them None; they can be filled later if you enable client evaluate.
+            _agg_loss = None
+            _agg_acc  = None
+
+            # No client-eval stats yet → 0.0 std/CI
+            loss_std = 0.0
+            acc_std  = 0.0
+            loss_ci_lower = None
+            loss_ci_upper = None
+            acc_ci_lower  = None
+            acc_ci_upper  = None
+
+            # 4) Write the server metrics row with actual communication time
+            _metrics_dir = self.base_dir / "metrics"
+            _metrics_dir.mkdir(exist_ok=True)
+            _server_csv = _metrics_dir / f"server_{self.server_id}_metrics.csv"
+            _write_header = not _server_csv.exists()
+
+            with open(_server_csv, "a", newline="") as _fsv:
+                _writer = csv.DictWriter(
+                    _fsv,
+                    fieldnames=[
+                        "global_round", "local_round",
+                        "agg_loss", "agg_acc",
+                        "server_loss", "server_acc", "server_samples", "server_eval_time_s",
+                        "loss_std", "acc_std",
+                        "loss_ci_lower", "loss_ci_upper",
+                        "acc_ci_lower", "acc_ci_upper",
+                        "total_bytes_up", "total_bytes_down",
+                        "avg_client_round_time", "avg_client_compute_time",
+                        "max_client_compute_time", "total_client_compute_time",
+                        "actual_round_time_sec", "actual_comm_time_sec", "estimated_comm_time_sec",
+                        "server_wall_clock_time",
+                    ],
+                )
+                if _write_header:
+                    _writer.writeheader()
+                _writer.writerow({
+                    "global_round": self.global_round,
+                    "local_round": rnd - 1,
+                    "agg_loss": _agg_loss,
+                    "agg_acc":  _agg_acc,
+                    "server_loss": _server_loss,
+                    "server_acc":  _server_acc,
+                    "server_samples": _server_samples,
+                    "server_eval_time_s": _server_eval_time,
+                    "loss_std": loss_std,
+                    "acc_std":  acc_std,
+                    "loss_ci_lower": loss_ci_lower,
+                    "loss_ci_upper": loss_ci_upper,
+                    "acc_ci_lower":  acc_ci_lower,
+                    "acc_ci_upper":  acc_ci_upper,
+                    "total_bytes_up":   total_bytes_up,
+                    "total_bytes_down": total_bytes_down,
+                    "avg_client_round_time":  avg_round_time,
+                    "avg_client_compute_time": avg_compute_time,
+                    "max_client_compute_time": round(_max_comp_time, 6),
+                    "total_client_compute_time": round(_total_comp_time, 6),
+                    "actual_round_time_sec": round(_actual_round_time, 6),
+                    "actual_comm_time_sec": round(_actual_comm_time, 6),
+                    "estimated_comm_time_sec": round(_estimated_comm_time, 6),
+                    "server_wall_clock_time": round(time.time() - round_start_time, 6),
+                })
+
+            logger.info(f"[{self.server_str}] (server-eval) Server metrics saved to {_server_csv}")
+
+        except Exception as e:
+            logger.warning(f"[{self.server_str}] Could not run/write server evaluation metrics: {e}")
+
+        return new_global, metrics 
+
 
 
     def _save_aggregated_model(self, parameters: Parameters, total_examples: int):
@@ -366,6 +496,9 @@ class LeafFedAvg(FedAvg):
 
     def configure_fit(self, server_round: int, parameters: Parameters, client_manager):
         """Configure fit with SCAFFOLD and FedProx parameters"""
+        # ✅ ACTUAL COMM TIME: Record round start time BEFORE any network transfer
+        self._round_start_times[server_round] = time.perf_counter()
+
         # Get base fit configurations from parent
         fit_cfgs = super().configure_fit(server_round, parameters, client_manager)
         logger.info(f"[{self.server_str}] Selected {len(fit_cfgs)} clients for round {server_round}")
@@ -490,14 +623,26 @@ class LeafFedAvg(FedAvg):
         total_bytes_down = sum(r[1].metrics.get("bytes_down_eval", 0) for r in results)
         avg_round_time = np.mean([r[1].metrics.get("round_time", 0) for r in results]) if results else 0
         avg_compute_time = np.mean([r[1].metrics.get("compute_s", 0) for r in results]) if results else 0
+
+        # ✅ ACTUAL COMM TIME: For evaluate phase (separate from fit timing)
+        _comp_times_eval = [r[1].metrics.get("compute_s", 0) for r in results]
+        _max_comp_time_eval = max(_comp_times_eval) if _comp_times_eval else 0.0
+        _total_comp_time_eval = sum(_comp_times_eval) if _comp_times_eval else 0.0
+
         wall_clock_time = time.time() - round_start
-        
-        # ✅ SIMPLIFIED: Write server metrics (removed local/gap columns)
+        # For evaluate, actual comm time is approximated (no separate configure_evaluate timing)
+        _actual_comm_time_eval = max(0.0, wall_clock_time - server_eval_time - _max_comp_time_eval)
+
+        # Estimated communication time
+        _assumed_mbps = 50.0
+        _estimated_comm_time_eval = ((total_bytes_up + total_bytes_down) * 8.0) / (_assumed_mbps * 1e6)
+
+        # ✅ Write server metrics with consistent columns (matches aggregate_fit)
         metrics_dir = self.base_dir / "metrics"
         metrics_dir.mkdir(exist_ok=True)
         server_csv = metrics_dir / f"server_{self.server_id}_metrics.csv"
         write_header = not server_csv.exists()
-        
+
         with open(server_csv, "a", newline="") as fsv:
             writer = csv.DictWriter(
                 fsv,
@@ -510,12 +655,14 @@ class LeafFedAvg(FedAvg):
                     "acc_ci_lower", "acc_ci_upper",
                     "total_bytes_up", "total_bytes_down",
                     "avg_client_round_time", "avg_client_compute_time",
+                    "max_client_compute_time", "total_client_compute_time",
+                    "actual_round_time_sec", "actual_comm_time_sec", "estimated_comm_time_sec",
                     "server_wall_clock_time",
                 ],
             )
             if write_header:
                 writer.writeheader()
-            
+
             writer.writerow({
                 "global_round": self.global_round,
                 "local_round": local_rnd,
@@ -529,15 +676,20 @@ class LeafFedAvg(FedAvg):
                 "acc_std": acc_std,
                 "loss_ci_lower": loss_ci_lower,
                 "loss_ci_upper": loss_ci_upper,
-                "acc_ci_lower": acc_ci_upper,
+                "acc_ci_lower": acc_ci_lower,
                 "acc_ci_upper": acc_ci_upper,
                 "total_bytes_up": total_bytes_up,
                 "total_bytes_down": total_bytes_down,
                 "avg_client_round_time": avg_round_time,
                 "avg_client_compute_time": avg_compute_time,
-                "server_wall_clock_time": wall_clock_time,
+                "max_client_compute_time": round(_max_comp_time_eval, 6),
+                "total_client_compute_time": round(_total_comp_time_eval, 6),
+                "actual_round_time_sec": round(wall_clock_time, 6),
+                "actual_comm_time_sec": round(_actual_comm_time_eval, 6),
+                "estimated_comm_time_sec": round(_estimated_comm_time_eval, 6),
+                "server_wall_clock_time": round(wall_clock_time, 6),
             })
-        
+
         logger.info(f"[{self.server_str}] Server metrics saved to {server_csv}")
         return aggregated
 

@@ -62,53 +62,39 @@ def _train_transform():
         Normalize(_CIFAR10_MEAN, _CIFAR10_STD),
     ])
 
-# SCAFFOLD's exact 6-layer CNN for CIFAR-10
+# LeNet-5 variant for CIFAR-10 (~62K parameters) - matches FedProx baseline
 class Net(nn.Module):
     """
-    Compact CIFAR-10 CNN: 3 conv blocks (32→64→128), BN+ReLU, maxpool,
-    global-avg-pool, classifier. ~0.9M params; solid baseline for CIFAR-10.
+    LeNet-5 style CNN for CIFAR-10 (~62K parameters).
+    Architecture matches the FedProx baseline for fair comparison:
+      - Conv1: 3→6, 5×5 kernel (456 params)
+      - MaxPool: 2×2
+      - Conv2: 6→16, 5×5 kernel (2,416 params)
+      - MaxPool: 2×2
+      - FC1: 400→120 (48,120 params)
+      - FC2: 120→84 (10,164 params)
+      - FC3: 84→10 (850 params)
+      Total: ~62,006 parameters
     """
     def __init__(self, in_ch: int = 3, img_h: int = 32, img_w: int = 32, n_class: int = 10):
         super().__init__()
-        self.block1 = nn.Sequential(
-            nn.Conv2d(in_ch, 32, kernel_size=3, padding=1, bias=False),
-            nn.BatchNorm2d(32),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(32, 32, kernel_size=3, padding=1, bias=False),
-            nn.BatchNorm2d(32),
-            nn.ReLU(inplace=True),
-            nn.MaxPool2d(2),           # 32x32 -> 16x16
-            nn.Dropout(0.1),
-        )
-        self.block2 = nn.Sequential(
-            nn.Conv2d(32, 64, kernel_size=3, padding=1, bias=False),
-            nn.BatchNorm2d(64),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False),
-            nn.BatchNorm2d(64),
-            nn.ReLU(inplace=True),
-            nn.MaxPool2d(2),           # 16x16 -> 8x8
-            nn.Dropout(0.1),
-        )
-        self.block3 = nn.Sequential(
-            nn.Conv2d(64, 128, kernel_size=3, padding=1, bias=False),
-            nn.BatchNorm2d(128),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(128, 128, kernel_size=3, padding=1, bias=False),
-            nn.BatchNorm2d(128),
-            nn.ReLU(inplace=True),
-            nn.MaxPool2d(2),           # 8x8 -> 4x4
-            nn.Dropout(0.1),
-        )
-        self.gap = nn.AdaptiveAvgPool2d(1)  # -> (B, 128, 1, 1)
-        self.head = nn.Linear(128, n_class)
+        self.conv1 = nn.Conv2d(in_ch, 6, kernel_size=5)      # 3*6*5*5 + 6 = 456
+        self.conv2 = nn.Conv2d(6, 16, kernel_size=5)          # 6*16*5*5 + 16 = 2,416
+        self.fc1 = nn.Linear(16 * 5 * 5, 120)                 # 400*120 + 120 = 48,120
+        self.fc2 = nn.Linear(120, 84)                         # 120*84 + 84 = 10,164
+        self.fc3 = nn.Linear(84, n_class)                     # 84*10 + 10 = 850
 
     def forward(self, x):
-        x = self.block1(x)
-        x = self.block2(x)
-        x = self.block3(x)
-        x = self.gap(x).flatten(1)
-        return self.head(x)
+        # Conv1 + ReLU + MaxPool: 32×32 → 28×28 → 14×14
+        x = F.max_pool2d(F.relu(self.conv1(x)), 2)
+        # Conv2 + ReLU + MaxPool: 14×14 → 10×10 → 5×5
+        x = F.max_pool2d(F.relu(self.conv2(x)), 2)
+        # Flatten: 16 × 5 × 5 = 400
+        x = x.view(x.size(0), -1)
+        # FC layers with ReLU
+        x = F.relu(self.fc1(x))
+        x = F.relu(self.fc2(x))
+        return self.fc3(x)
 
 
 # ──────────────────────── Torchvision CIFAR-10 loader ──────────────────────
